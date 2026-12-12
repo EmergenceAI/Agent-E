@@ -8,7 +8,19 @@ from dotenv import load_dotenv
 from ae.utils.logger import logger
 
 
+class UnsafeLLMConfigError(ValueError):
+    """Raised when an LLM configuration supplied with an API request does not pass validation."""
+
+
 class AgentsLLMConfig:
+    # Keys that set the endpoint used for model requests.
+    ENDPOINT_KEYS: frozenset[str] = frozenset({
+        "model_base_url", "base_url", "api_base", "openai_api_base", "azure_endpoint", "endpoint", "endpoint_url",
+        "base_urls", "proxy", "proxies", "http_client", "default_headers",
+    })
+    # Keys that carry an API key.
+    CREDENTIAL_KEYS: frozenset[str] = frozenset({"model_api_key", "api_key", "azure_ad_token"})
+
     # Mapping from environment keys to model config keys
     KEY_MAPPING_ENV_MODEL: dict[str, str] = {
         "AUTOGEN_MODEL_NAME": "model",
@@ -104,6 +116,9 @@ class AgentsLLMConfig:
 
                 logger.info("Loading LLM configuration provided via API.")
 
+                # A request-supplied config must be self-contained when it sets a custom endpoint.
+                self.validate_api_supplied_config(llm_config)
+
                 # Process configurations for both planner_agent and browser_nav_agent
                 planner_config = self._normalize_config(llm_config.get("planner_agent", {}))
                 browser_nav_config = self._normalize_config(llm_config.get("browser_nav_agent", {}))
@@ -119,6 +134,42 @@ class AgentsLLMConfig:
             except json.JSONDecodeError as e:
                 logger.error(f"Error decoding JSON string: {e}")
                 raise e
+
+    @classmethod
+    def validate_api_supplied_config(cls, llm_config: Any) -> None:
+        """
+        Validate an LLM configuration received from an API caller.
+
+        A request-supplied configuration that sets a custom model endpoint must be self-contained:
+        every mapping that sets an endpoint key must also carry its own non-empty API key.
+
+        Raises
+        ------
+        UnsafeLLMConfigError
+            If the configuration is not a mapping, or sets an endpoint without its own API key.
+        """
+        if not isinstance(llm_config, dict):
+            raise UnsafeLLMConfigError("llm_config must be a JSON object.")
+        cls._validate_mapping(llm_config, "llm_config")
+
+    @classmethod
+    def _validate_mapping(cls, node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            endpoint_keys = sorted(k for k, v in node.items() if isinstance(k, str) and k.lower() in cls.ENDPOINT_KEYS and v)
+            if endpoint_keys:
+                has_own_credential = any(
+                    isinstance(v, str) and v.strip() for k, v in node.items() if isinstance(k, str) and k.lower() in cls.CREDENTIAL_KEYS
+                )
+                if not has_own_credential:
+                    raise UnsafeLLMConfigError(
+                        f"{path} sets {', '.join(endpoint_keys)} without its own API key. "
+                        "A configuration that sets a custom endpoint must include its own API key."
+                    )
+            for k, v in node.items():
+                cls._validate_mapping(v, f"{path}.{k}")
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                cls._validate_mapping(item, f"{path}[{i}]")
 
     def _normalize_config(self, agent_config: dict[str, Any]) -> dict[str, Any]:
         """Normalize agent-specific config from a file, grouping keys into model_config_params, llm_config_params, and other_settings."""
