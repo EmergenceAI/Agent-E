@@ -210,6 +210,21 @@ curl --location 'http://127.0.0.1:8000/execute_task' \
     "llm_config":{"planner_agent":{...}, "browser_nav_agent":{...}}
 }'
 ```
+#### Securing the web endpoint
+
+When running the API server on a shared or public network, enable token authentication.
+
+- **Require a token.** Set `AGENT_E_API_TOKEN` in the server's environment. When it is set, `/execute_task` only accepts requests that send `Authorization: Bearer <token>`. When it is not set, the server accepts unauthenticated requests and logs a warning at startup.
+
+   ```bash
+   curl --location 'http://127.0.0.1:8000/execute_task' \
+   --header 'Authorization: Bearer <token>' \
+   --header 'Content-Type: application/json' \
+   --data '{"command": "go to espn, look for soccer news, report the names of the most recent soccer champs"}'
+   ```
+
+- **Custom endpoints need their own key.** If an `llm_config` sent with a request sets a model endpoint (for example `model_base_url`), it must also include its own `model_api_key`. Requests that set an endpoint without a key are rejected with HTTP 400.
+
 ### Customizing LLM Parameters
 Agent-E supports advanced LLM configurations using environment variables or JSON-based configuration files. This allows users to customize how the underlying model behaves, such as setting temperature, top-p, and model API base URLs.
 

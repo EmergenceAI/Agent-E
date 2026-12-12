@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -8,7 +9,9 @@ from queue import Queue
 from typing import Any
 
 import uvicorn
+from fastapi import Depends
 from fastapi import FastAPI
+from fastapi import HTTPException
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -18,6 +21,7 @@ from pydantic import Field
 import ae.core.playwright_manager as browserManager
 from ae.config import SOURCE_LOG_FOLDER_PATH
 from ae.core.agents_llm_config import AgentsLLMConfig
+from ae.core.agents_llm_config import UnsafeLLMConfigError
 from ae.core.autogen_wrapper import AutogenWrapper
 from ae.utils.formatting_helper import is_terminating_message
 from ae.utils.ui_messagetype import MessageType
@@ -48,6 +52,20 @@ class CommandQueryModel(BaseModel):
     request_originator: str | None = Field(None, description="Optional id of the request originator")
 
 
+def require_api_token(request: Request) -> None:
+    """
+    Require a bearer token on protected routes when AGENT_E_API_TOKEN is set.
+
+    Set AGENT_E_API_TOKEN on the server and send `Authorization: Bearer <token>` with each request.
+    """
+    expected = os.getenv("AGENT_E_API_TOKEN", "").strip()
+    if not expected:
+        return
+    scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(supplied.strip().encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Missing or invalid API token.", headers={"WWW-Authenticate": "Bearer"})
+
+
 def get_app() -> FastAPI:
     """Starts the Application"""
     fast_app = FastAPI(title=APP_NAME, version=APP_VERSION, debug=IS_DEBUG)
@@ -70,11 +88,19 @@ async def startup_event():
     if container_id.strip() == "":
         container_id = str(uuid.uuid4())
         os.environ["CONTAINER_ID"] = container_id
+    if not os.getenv("AGENT_E_API_TOKEN", "").strip():
+        logger.warning("AGENT_E_API_TOKEN is not set: /execute_task accepts unauthenticated requests. "
+                       "Do not expose this server to untrusted networks without setting it.")
     await browser_manager.async_initialize()
 
 
-@app.post("/execute_task", description="Execute a given command related to web navigation and return the result.")
+@app.post("/execute_task", description="Execute a given command related to web navigation and return the result.", dependencies=[Depends(require_api_token)])
 async def execute_task(request: Request, query_model: CommandQueryModel):
+    if query_model.llm_config is not None:
+        try:
+            AgentsLLMConfig.validate_api_supplied_config(query_model.llm_config)
+        except UnsafeLLMConfigError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
     notification_queue = Queue()  # type: ignore
     transaction_id = str(uuid.uuid4()) if query_model.clientid is None else query_model.clientid
     register_notification_listener(notification_queue)
